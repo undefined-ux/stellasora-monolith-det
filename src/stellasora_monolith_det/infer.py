@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -11,9 +11,15 @@ from onnxruntime import InferenceSession, SessionOptions
 from PIL import Image
 
 from ._models import resolve_model
-from .constants import Category
+from .constants import ImageCategory, ItemCategory
 
-__all__ = ["BBox", "DetectionResult", "ImageInput", "MonolithUIInfer"]
+__all__ = [
+    "BBox",
+    "DetectionItemResult",
+    "DetectionResult",
+    "ImageInput",
+    "MonolithUIInfer",
+]
 
 type Fp32NDArray = npt.NDArray[np.float32]
 type Int64NDArray = npt.NDArray[np.int64]
@@ -24,7 +30,7 @@ type Provider = str | tuple[str, dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
-class DetectionResult:
+class DetectionItemResult:
     """Single detected UI element in original image coordinates.
 
     Attributes:
@@ -34,7 +40,7 @@ class DetectionResult:
             original image space.
     """
 
-    category: Category
+    category: ItemCategory
     confidence: float
     bbox: BBox
 
@@ -43,6 +49,59 @@ class DetectionResult:
         """Return the ``(x, y)`` center point of ``bbox``."""
         x1, y1, x2, y2 = self.bbox
         return (x1 + x2) / 2, (y1 + y2) / 2
+
+
+_ITEM_TO_IMAGE_CATEGORY: Final[dict[ItemCategory, ImageCategory]] = {
+    item_category: image_category
+    for image_category in ImageCategory
+    for item_category in image_category.value
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DetectionResult:
+    """Detection output for a single image, including inferred scene category.
+
+    Attributes:
+        category: Inferred high-level UI scene category, or
+            :attr:`ImageCategory.UNKNOWN` if no scene-specific items were detected.
+        items: Detected UI elements meeting the confidence threshold.
+    """
+
+    category: ImageCategory
+    items: list[DetectionItemResult]
+
+    @classmethod
+    def init(cls, items: list[DetectionItemResult]) -> Self:
+        """Construct a result and infer ``category`` from detected items.
+
+        Sums confidences of items belonging to each :class:`ImageCategory` and
+        selects the highest-scoring category (breaking ties by maximum single-item
+        confidence). Returns :attr:`ImageCategory.UNKNOWN` when no scene-specific
+        items are present.
+
+        Args:
+            items: Detected UI items for the image.
+
+        Returns:
+            A :class:`DetectionResult` with the inferred scene category.
+        """
+        scores: dict[ImageCategory, float] = {}
+        max_scores: dict[ImageCategory, float] = {}
+        for item in items:
+            image_category = _ITEM_TO_IMAGE_CATEGORY.get(item.category)
+            if image_category is None:
+                continue
+            scores[image_category] = scores.get(image_category, 0.0) + item.confidence
+            if item.confidence > max_scores.get(image_category, -1.0):
+                max_scores[image_category] = item.confidence
+
+        category = (
+            max(scores, key=lambda cat: (scores[cat], max_scores[cat]))
+            if scores
+            else ImageCategory.UNKNOWN
+        )
+        return cls(category=category, items=items)
 
 
 class MonolithUIInfer:
@@ -141,29 +200,31 @@ class MonolithUIInfer:
         boxes: npt.NDArray[Any],
         scores: npt.NDArray[Any],
         threshold: float,
-    ) -> list[DetectionResult]:
+    ) -> DetectionResult:
         keep = scores[0] >= threshold
 
-        return [
-            DetectionResult(
-                category=Category(int(label)),
-                confidence=float(score),
-                bbox=(float(x1), float(y1), float(x2), float(y2)),
-            )
-            for label, (x1, y1, x2, y2), score in zip(
-                labels[0][keep],
-                boxes[0][keep],
-                scores[0][keep],
-                strict=True,
-            )
-        ]
+        return DetectionResult.init(
+            [
+                DetectionItemResult(
+                    category=ItemCategory(int(label)),
+                    confidence=float(score),
+                    bbox=(float(x1), float(y1), float(x2), float(y2)),
+                )
+                for label, (x1, y1, x2, y2), score in zip(
+                    labels[0][keep],
+                    boxes[0][keep],
+                    scores[0][keep],
+                    strict=True,
+                )
+            ]
+        )
 
     def __call__(
         self,
         image: ImageInput,
         *,
         threshold: float | None = None,
-    ) -> list[DetectionResult]:
+    ) -> DetectionResult:
         """Detect UI elements in a single image.
 
         Args:
@@ -174,7 +235,8 @@ class MonolithUIInfer:
                 to :attr:`threshold` when ``None``.
 
         Returns:
-            Detected UI elements meeting or exceeding the confidence threshold.
+            A :class:`DetectionResult` containing the inferred scene category and
+            detected UI elements meeting or exceeding the confidence threshold.
 
         Raises:
             TypeError: If ``image`` is neither a ``PIL.Image.Image`` nor a
